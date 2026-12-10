@@ -1,0 +1,578 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>DOCX RTL Fixer</title>
+<style>
+  :root { --fg:#1f2430; --muted:#667085; --line:#d7dce5; --accent:#2457d6; --bg:#f4f6fa; --ok:#157347; --err:#b42318; }
+  * { box-sizing: border-box; }
+  body { margin:0; font:15px/1.5 system-ui,-apple-system,"Segoe UI",Roboto,sans-serif; color:var(--fg); background:var(--bg); }
+  main { max-width:760px; margin:0 auto; padding:40px 20px 60px; }
+  h1 { font-size:24px; margin:0 0 4px; }
+  .sub { color:var(--muted); margin:0 0 24px; }
+  .card { background:#fff; border:1px solid var(--line); border-radius:12px; padding:20px; margin-bottom:16px; }
+  #drop { border:2px dashed var(--line); border-radius:12px; padding:36px 16px; text-align:center; cursor:pointer; transition:.15s; background:#fafbfd; }
+  #drop.over, #drop:hover, #drop:focus-visible { border-color:var(--accent); background:#eef3ff; outline:none; }
+  #drop strong { color:var(--accent); }
+  #drop small { display:block; color:var(--muted); margin-top:4px; }
+  label.opt { display:flex; gap:10px; align-items:flex-start; margin:10px 0 0; cursor:pointer; }
+  label.opt input { margin-top:4px; }
+  label.opt small { display:block; color:var(--muted); }
+  button { font:inherit; padding:8px 16px; border-radius:8px; border:1px solid var(--accent); background:var(--accent); color:#fff; cursor:pointer; }
+  button:disabled { opacity:.4; cursor:default; }
+  #msg { margin:0 0 16px; padding:10px 14px; border-radius:8px; display:none; }
+  #msg.err { display:block; background:#fef3f2; color:var(--err); border:1px solid #fecdca; }
+  #msg.ok { display:block; background:#ecfdf3; color:var(--ok); border:1px solid #abefc6; }
+  #result { display:none; }
+  .stats { display:flex; gap:24px; flex-wrap:wrap; margin:0 0 12px; }
+  .stats div b { display:block; font-size:22px; }
+  .stats div span { color:var(--muted); font-size:13px; }
+  ul.samples { list-style:none; margin:12px 0 0; padding:0; }
+  ul.samples li { padding:8px 10px; border:1px solid var(--line); border-radius:8px; margin-bottom:6px; font-size:16px; white-space:pre-wrap; }
+  ul.samples mark { background:#ffe58f; color:inherit; border-radius:3px; }
+  h2 { font-size:15px; margin:0 0 4px; }
+  .hint { color:var(--muted); font-size:13px; }
+</style>
+</head>
+<body>
+<main>
+  <h1>DOCX RTL Fixer</h1>
+  <p class="sub">Fixes the direction (<code>&lt;w:rtl/&gt;</code>) of spaces, brackets, quotes and punctuation in mixed Hebrew / English text. Runs entirely in your browser &mdash; the file is never uploaded.</p>
+
+  <div class="card">
+    <div id="drop" tabindex="0" role="button" aria-label="Choose a .docx file">
+      <strong>Choose a .docx file</strong> or drop it here
+      <small>The fixed file is downloaded automatically as <em>name.fixed.docx</em></small>
+    </div>
+    <input id="file" type="file" accept=".docx,application/vnd.openxmlformats-officedocument.wordprocessingml.document" hidden>
+
+    <label class="opt"><input type="checkbox" id="optCs" checked>
+      <span>Keep size / bold / italic when a run becomes RTL
+        <small>Copies <code>sz</code>, <code>b</code>, <code>i</code> to <code>szCs</code>, <code>bCs</code>, <code>iCs</code> if missing, so the complex-script formatting Word applies to RTL runs looks the same.</small></span></label>
+    <label class="opt"><input type="checkbox" id="optBidi">
+      <span>Also mark Hebrew/Arabic-led paragraphs as right-to-left (<code>&lt;w:bidi/&gt;</code>)
+        <small>Off by default. Paragraph direction is otherwise only read, never changed. Turning this on can flip left/right alignment.</small></span></label>
+  </div>
+
+  <p id="msg"></p>
+
+  <div class="card" id="result">
+    <h2>Result</h2>
+    <div class="stats">
+      <div><b id="sParas">0</b><span>paragraphs changed</span></div>
+      <div><b id="sRuns">0</b><span>runs re-marked</span></div>
+      <div><b id="sSplit">0</b><span>runs split</span></div>
+      <div><b id="sBidi">0</b><span>paragraphs set RTL</span></div>
+    </div>
+    <button id="again" disabled>Download again</button>
+    <p class="hint" id="sampleHint"></p>
+    <ul class="samples" id="samples"></ul>
+  </div>
+</main>
+
+<script>
+(function () {
+'use strict';
+
+/* ======================================================================
+ * 1. Bidi resolution (simplified Unicode Bidirectional Algorithm)
+ * ==================================================================== */
+const RE_L  = /^\p{L}$/u;
+const RE_M  = /^\p{M}$/u;
+const RE_ND = /^\p{Nd}$/u;
+const ET  = new Set('#$%¢£¤¥°±‰‱€٪'.split(''));
+const SEP = new Set(',.:/ +-−،'.split(''));
+const OPEN  = { '(':')', '[':']', '{':'}', '<':'>', '«':'»', '‹':'›' };
+const CLOSE = {}; for (const k in OPEN) CLOSE[OPEN[k]] = k;
+
+function inRanges(cp, r) { for (let i = 0; i < r.length; i += 2) if (cp >= r[i] && cp <= r[i + 1]) return true; return false; }
+const RTL_LETTER_RANGES = [0x600,0x8FF, 0xFB50,0xFDFF, 0xFE70,0xFEFF, 0x10800,0x10FFF, 0x1E800,0x1EFFF];
+
+// Returns 'R' | 'L' | 'N' (number) | 'M' (combining mark) | 'S' (neutral)
+function classify(ch) {
+  const cp = ch.codePointAt(0);
+  if (cp === 0x200F) return 'R';
+  if (cp === 0x200E) return 'L';
+  if (RE_M.test(ch)) return 'M';
+  if (RE_ND.test(ch)) return 'N';
+  if ((cp >= 0x590 && cp <= 0x5FF) || (cp >= 0xFB1D && cp <= 0xFB4F)) return 'R';   // Hebrew letters + punctuation
+  if (RE_L.test(ch)) return inRanges(cp, RTL_LETTER_RANGES) ? 'R' : 'L';
+  return 'S';
+}
+
+function toChars(x) { return typeof x === 'string' ? Array.from(x) : x; }
+
+function firstStrong(chars) {
+  chars = toChars(chars);
+  for (const ch of chars) { const c = classify(ch); if (c === 'R' || c === 'L') return c; }
+  return 'L';
+}
+
+/**
+ * Resolve the visual direction of every character.
+ * @param {string|string[]} input  text (or array of code points)
+ * @param {'L'|'R'} paraDir        paragraph (embedding) direction
+ * @returns {('L'|'R')[]}
+ */
+function resolve(input, paraDir) {
+  const chars = toChars(input), n = chars.length;
+  const e = paraDir === 'R' ? 'R' : 'L', o = e === 'R' ? 'L' : 'R';
+  const cls = chars.map(classify);
+  // W1: combining marks take the class of the previous character
+  for (let i = 0; i < n; i++) if (cls[i] === 'M') cls[i] = i > 0 ? cls[i - 1] : 'S';
+  // W5: terminators adjacent to a number become part of it
+  for (let i = 0; i < n; ) {
+    if (cls[i] === 'S' && ET.has(chars[i])) {
+      let j = i; while (j + 1 < n && cls[j + 1] === 'S' && ET.has(chars[j + 1])) j++;
+      if ((i > 0 && cls[i - 1] === 'N') || (j + 1 < n && cls[j + 1] === 'N')) for (let k = i; k <= j; k++) cls[k] = 'N';
+      i = j + 1;
+    } else i++;
+  }
+  // W4: a single separator between two numbers is part of the number (1,000  3.5)
+  const base = cls.slice();
+  for (let i = 1; i < n - 1; i++)
+    if (base[i] === 'S' && SEP.has(chars[i]) && base[i - 1] === 'N' && base[i + 1] === 'N') cls[i] = 'N';
+
+  // W7: numbers take the direction of the preceding strong character (or paragraph direction)
+  const dir = new Array(n).fill(null);
+  let last = e;
+  for (let i = 0; i < n; i++) {
+    if (cls[i] === 'R' || cls[i] === 'L') { dir[i] = cls[i]; last = cls[i]; }
+    else if (cls[i] === 'N') dir[i] = last;
+  }
+
+  // N0: bracket pairs
+  const pairs = [], stack = [];
+  for (let i = 0; i < n; i++) {
+    if (cls[i] !== 'S') continue;
+    const ch = chars[i];
+    if (OPEN[ch]) stack.push({ ch, i });
+    else if (CLOSE[ch]) {
+      for (let k = stack.length - 1; k >= 0; k--)
+        if (stack[k].ch === CLOSE[ch]) { pairs.push([stack[k].i, i]); stack.length = k; break; }
+    }
+  }
+  pairs.sort((a, b) => a[0] - b[0]);
+  for (const [a, b] of pairs) {
+    let hasE = false, hasO = false;
+    for (let k = a + 1; k < b; k++) { if (dir[k] === e) hasE = true; else if (dir[k] === o) hasO = true; }
+    let d = null;
+    if (hasE) d = e;
+    else if (hasO) {
+      let ctx = e;
+      for (let k = a - 1; k >= 0; k--) if (dir[k] !== null) { ctx = dir[k]; break; }
+      d = ctx === o ? o : e;
+    }
+    if (d) { dir[a] = d; dir[b] = d; }
+  }
+
+  // N1 / N2: remaining neutrals
+  for (let i = 0; i < n; ) {
+    if (dir[i] !== null) { i++; continue; }
+    let j = i; while (j + 1 < n && dir[j + 1] === null) j++;
+    const before = i > 0 ? dir[i - 1] : e;
+    const after = j + 1 < n ? dir[j + 1] : e;
+    const d = before === after ? before : e;
+    for (let k = i; k <= j; k++) dir[k] = d;
+    i = j + 1;
+  }
+  return dir;
+}
+
+/* ======================================================================
+ * 2. ZIP container (reader / writer using native (De)CompressionStream)
+ * ==================================================================== */
+const CRC_TABLE = (() => {
+  const t = new Uint32Array(256);
+  for (let n = 0; n < 256; n++) { let c = n; for (let k = 0; k < 8; k++) c = c & 1 ? 0xEDB88320 ^ (c >>> 1) : c >>> 1; t[n] = c >>> 0; }
+  return t;
+})();
+function crc32(buf) { let c = 0xFFFFFFFF; for (let i = 0; i < buf.length; i++) c = CRC_TABLE[(c ^ buf[i]) & 0xFF] ^ (c >>> 8); return (c ^ 0xFFFFFFFF) >>> 0; }
+
+async function pipeBytes(bytes, stream) {
+  const out = new Blob([bytes]).stream().pipeThrough(stream);
+  return new Uint8Array(await new Response(out).arrayBuffer());
+}
+function requireStreams() {
+  if (typeof DecompressionStream === 'undefined' || typeof CompressionStream === 'undefined')
+    throw new Error('This browser does not support DecompressionStream. Please use a current Chrome, Edge, Firefox or Safari.');
+}
+const inflateRaw = (b) => pipeBytes(b, new DecompressionStream('deflate-raw'));
+const deflateRaw = (b) => pipeBytes(b, new CompressionStream('deflate-raw'));
+
+function readZip(buf) {
+  const dv = new DataView(buf.buffer, buf.byteOffset, buf.byteLength);
+  let eocd = -1;
+  for (let i = buf.length - 22; i >= Math.max(0, buf.length - 22 - 0xFFFF); i--)
+    if (dv.getUint32(i, true) === 0x06054B50) { eocd = i; break; }
+  if (eocd < 0) throw new Error('This is not a valid .docx file (zip structure not found).');
+  const count = dv.getUint16(eocd + 10, true), cdOff = dv.getUint32(eocd + 16, true);
+  if (count === 0xFFFF || cdOff === 0xFFFFFFFF) throw new Error('ZIP64 archives are not supported.');
+  const dec = new TextDecoder('utf-8'), entries = [];
+  let p = cdOff;
+  for (let n = 0; n < count; n++) {
+    if (dv.getUint32(p, true) !== 0x02014B50) throw new Error('Corrupt zip central directory.');
+    const nlen = dv.getUint16(p + 28, true), elen = dv.getUint16(p + 30, true), clen = dv.getUint16(p + 32, true);
+    const lho = dv.getUint32(p + 42, true);
+    const csize = dv.getUint32(p + 20, true);
+    const lnl = dv.getUint16(lho + 26, true), lel = dv.getUint16(lho + 28, true);
+    const start = lho + 30 + lnl + lel;
+    const nameBytes = buf.slice(p + 46, p + 46 + nlen);
+    entries.push({
+      name: dec.decode(nameBytes), nameBytes,
+      madeBy: dv.getUint16(p + 4, true), needed: dv.getUint16(p + 6, true),
+      flags: dv.getUint16(p + 8, true) & ~0x08, method: dv.getUint16(p + 10, true),
+      time: dv.getUint16(p + 12, true), date: dv.getUint16(p + 14, true),
+      crc: dv.getUint32(p + 16, true), csize, usize: dv.getUint32(p + 24, true),
+      intAttr: dv.getUint16(p + 36, true), extAttr: dv.getUint32(p + 38, true),
+      data: buf.subarray(start, start + csize), newData: null
+    });
+    p += 46 + nlen + elen + clen;
+  }
+  return entries;
+}
+
+async function entryBytes(en) {
+  if (en.method === 0) return en.data;
+  if (en.method === 8) return inflateRaw(en.data);
+  throw new Error('Unsupported zip compression method ' + en.method + ' in ' + en.name);
+}
+
+async function writeZip(entries) {
+  const chunks = [], central = [];
+  let off = 0;
+  const u16 = (v) => new Uint8Array([v & 255, (v >>> 8) & 255]);
+  const u32 = (v) => new Uint8Array([v & 255, (v >>> 8) & 255, (v >>> 16) & 255, (v >>> 24) & 255]);
+  const push = (...parts) => { for (const x of parts) { chunks.push(x); off += x.length; } };
+  for (const en of entries) {
+    let { method, crc, csize, usize, data } = en;
+    if (en.newData) {
+      data = await deflateRaw(en.newData); method = 8; crc = crc32(en.newData); csize = data.length; usize = en.newData.length;
+    }
+    const lho = off;
+    push(u32(0x04034B50), u16(en.needed || 20), u16(en.flags), u16(method), u16(en.time), u16(en.date),
+         u32(crc), u32(csize), u32(usize), u16(en.nameBytes.length), u16(0), en.nameBytes, data);
+    central.push([u32(0x02014B50), u16(en.madeBy), u16(en.needed || 20), u16(en.flags), u16(method), u16(en.time), u16(en.date),
+         u32(crc), u32(csize), u32(usize), u16(en.nameBytes.length), u16(0), u16(0), u16(0), u16(en.intAttr),
+         u32(en.extAttr), u32(lho), en.nameBytes]);
+  }
+  const cdStart = off;
+  for (const c of central) push(...c);
+  const cdSize = off - cdStart;
+  push(u32(0x06054B50), u16(0), u16(0), u16(entries.length), u16(entries.length), u32(cdSize), u32(cdStart), u16(0));
+  return new Blob(chunks, { type: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document' });
+}
+
+/* ======================================================================
+ * 3. WordprocessingML helpers
+ * ==================================================================== */
+const W = 'http://schemas.openxmlformats.org/wordprocessingml/2006/main';
+const XMLNS = 'http://www.w3.org/XML/1998/namespace';
+const RPR_ORDER = ['rStyle','rFonts','b','bCs','i','iCs','caps','smallCaps','strike','dstrike','outline','shadow','emboss','imprint',
+  'noProof','snapToGrid','vanish','webHidden','color','spacing','w','kern','position','sz','szCs','highlight','u','effect','bdr','shd',
+  'fitText','vertAlign','rtl','cs','em','lang','eastAsianLayout','specVanish','oMath'];
+const PPR_ORDER = ['pStyle','keepNext','keepLines','pageBreakBefore','framePr','widowControl','numPr','suppressLineNumbers','pBdr','shd',
+  'tabs','suppressAutoHyphens','kinsoku','wordWrap','overflowPunct','topLinePunct','autoSpaceDE','autoSpaceDN','bidi','adjustRightInd',
+  'snapToGrid','spacing','ind','contextualSpacing','mirrorIndents','suppressOverlap','jc','textDirection','textAlignment',
+  'textboxTightWrap','outlineLvl','divId','cnfStyle','rPr','sectPr','pPrChange'];
+
+function child(el, name) {
+  for (let c = el.firstChild; c; c = c.nextSibling)
+    if (c.nodeType === 1 && c.namespaceURI === W && c.localName === name) return c;
+  return null;
+}
+function wval(el) { return el.getAttributeNS(W, 'val') ?? el.getAttribute('w:val'); }
+function boolOn(el) { if (!el) return undefined; const v = wval(el); return !(v === '0' || v === 'false' || v === 'off'); }
+function prefixOf(el) { return el.prefix ? el.prefix + ':' : ''; }
+function mk(doc, like, name) { return doc.createElementNS(W, prefixOf(like) + name); }
+
+function insertOrdered(parent, el, order) {
+  const idx = order.indexOf(el.localName);
+  for (let c = parent.firstChild; c; c = c.nextSibling) {
+    if (c.nodeType !== 1) continue;
+    const ci = c.namespaceURI === W ? order.indexOf(c.localName) : -1;
+    if ((ci < 0 ? Infinity : ci) > idx) { parent.insertBefore(el, c); return; }
+  }
+  parent.appendChild(el);
+}
+
+function hasRtl(run) {
+  const rPr = child(run, 'rPr');
+  return !!(rPr && boolOn(child(rPr, 'rtl')));
+}
+
+function setRtl(run, on, opts) {
+  const doc = run.ownerDocument;
+  let rPr = child(run, 'rPr');
+  if (on) {
+    if (!rPr) { rPr = mk(doc, run, 'rPr'); run.insertBefore(rPr, run.firstChild); }
+    const r = child(rPr, 'rtl');
+    if (r) { r.removeAttributeNS(W, 'val'); r.removeAttribute('w:val'); }
+    else insertOrdered(rPr, mk(doc, run, 'rtl'), RPR_ORDER);
+    if (opts.syncCs) {
+      for (const [src, dst] of [['sz', 'szCs'], ['b', 'bCs'], ['i', 'iCs']]) {
+        const s = child(rPr, src);
+        if (s && !child(rPr, dst)) {
+          const d = mk(doc, run, dst), v = wval(s);
+          if (v !== null) d.setAttributeNS(W, prefixOf(run) + 'val', v);
+          insertOrdered(rPr, d, RPR_ORDER);
+        }
+      }
+    }
+  } else if (rPr) {
+    const r = child(rPr, 'rtl');
+    if (!r) return;
+    if (child(rPr, 'rStyle')) r.setAttributeNS(W, prefixOf(run) + 'val', '0');   // keep style from re-applying RTL
+    else { rPr.removeChild(r); if (!rPr.firstChild) run.removeChild(rPr); }
+  }
+}
+
+function parseStyles(xml) {
+  const info = { styles: new Map(), defaultPara: null, docDefaultBidi: undefined };
+  if (!xml) return info;
+  const doc = new DOMParser().parseFromString(xml, 'application/xml');
+  if (doc.getElementsByTagName('parsererror').length) return info;
+  for (const s of Array.from(doc.getElementsByTagNameNS(W, 'style'))) {
+    if ((s.getAttributeNS(W, 'type') || s.getAttribute('w:type')) !== 'paragraph') continue;
+    const id = s.getAttributeNS(W, 'styleId') || s.getAttribute('w:styleId');
+    const pPr = child(s, 'pPr'), basedOn = child(s, 'basedOn');
+    info.styles.set(id, { bidi: pPr ? boolOn(child(pPr, 'bidi')) : undefined, basedOn: basedOn ? wval(basedOn) : null });
+    const def = s.getAttributeNS(W, 'default') || s.getAttribute('w:default');
+    if (def === '1' || def === 'true') info.defaultPara = id;
+  }
+  const dd = doc.getElementsByTagNameNS(W, 'pPrDefault')[0];
+  if (dd) { const pPr = child(dd, 'pPr'); if (pPr) info.docDefaultBidi = boolOn(child(pPr, 'bidi')); }
+  return info;
+}
+
+// true / false when direction is stated explicitly (directly, via style, or defaults); undefined otherwise
+function paraBidi(p, styleInfo) {
+  const pPr = child(p, 'pPr');
+  let b = pPr ? boolOn(child(pPr, 'bidi')) : undefined;
+  if (b !== undefined) return b;
+  let id = null;
+  if (pPr) { const ps = child(pPr, 'pStyle'); if (ps) id = wval(ps); }
+  if (!id) id = styleInfo.defaultPara;
+  const seen = new Set();
+  while (id && !seen.has(id) && styleInfo.styles.has(id)) {
+    seen.add(id);
+    const s = styleInfo.styles.get(id);
+    if (s.bidi !== undefined) return s.bidi;
+    id = s.basedOn;
+  }
+  return styleInfo.docDefaultBidi;
+}
+
+const SKIP_IN_PARA = new Set(['pPr', 'del', 'moveFrom', 'p', 'rPr', 'sdtPr', 'sdtEndPr']);
+function collectRuns(node, out) {
+  for (let c = node.firstChild; c; c = c.nextSibling) {
+    if (c.nodeType !== 1 || c.namespaceURI !== W) continue;
+    if (c.localName === 'r') out.push(c);
+    else if (!SKIP_IN_PARA.has(c.localName)) collectRuns(c, out);   // hyperlink, ins, smartTag, sdtContent, ...
+  }
+}
+
+/* ======================================================================
+ * 4. Paragraph / part / document processing
+ * ==================================================================== */
+function processParagraph(p, ctx) {
+  const runs = [];
+  collectRuns(p, runs);
+  if (!runs.length) return;
+
+  // Flatten the paragraph into a character stream, remembering which run/element each char came from.
+  const chars = [], infos = [];
+  for (const run of runs) {
+    const atoms = [];
+    for (const el of Array.from(run.childNodes)) {
+      if (el.nodeType !== 1) continue;
+      if (el.namespaceURI !== W) { atoms.push({ el, kind: 'x' }); continue; }
+      switch (el.localName) {
+        case 'rPr': break;
+        case 't': { const cs = Array.from(el.textContent); atoms.push({ el, kind: 't', start: chars.length, chars: cs }); for (const c of cs) chars.push(c); break; }
+        case 'tab': atoms.push({ el, kind: 'c', start: chars.length }); chars.push('\t'); break;
+        case 'br': case 'cr': atoms.push({ el, kind: 'c', start: chars.length }); chars.push('\n'); break;
+        case 'noBreakHyphen': atoms.push({ el, kind: 'c', start: chars.length }); chars.push('-'); break;
+        default: atoms.push({ el, kind: 'x' });
+      }
+    }
+    infos.push({ run, atoms });
+  }
+  if (!chars.length) return;
+
+  const explicit = paraBidi(p, ctx.styleInfo);
+  const paraDir = explicit === undefined ? firstStrong(chars) : explicit ? 'R' : 'L';
+  const dirs = resolve(chars, paraDir);
+  const changed = new Array(chars.length).fill(false);
+  let touched = false;
+
+  for (const { run, atoms } of infos) {
+    const was = hasRtl(run);
+    // split atoms into direction segments
+    const segs = [];
+    for (const a of atoms) {
+      if (a.kind === 't') {
+        const n = a.chars.length;
+        if (!n) { segs.push({ a, dir: null, whole: true }); continue; }
+        for (let i = 0; i < n; ) {
+          let j = i; const d = dirs[a.start + i];
+          while (j < n && dirs[a.start + j] === d) j++;
+          segs.push({ a, from: i, to: j, dir: d, whole: i === 0 && j === n });
+          i = j;
+        }
+      } else if (a.kind === 'c') segs.push({ a, dir: dirs[a.start], whole: true });
+      else segs.push({ a, dir: null, whole: true });
+    }
+    let prev = null;
+    for (const s of segs) { if (s.dir === null) s.dir = prev; else prev = s.dir; }
+    let next = null;
+    for (let i = segs.length - 1; i >= 0; i--) { if (segs[i].dir === null) segs[i].dir = next; else next = segs[i].dir; }
+    if (segs.every((s) => s.dir === null)) continue;     // run without any text
+
+    // changed-char bookkeeping (for the preview)
+    for (const a of atoms) {
+      if (a.kind === 't') for (let i = 0; i < a.chars.length; i++) { if ((dirs[a.start + i] === 'R') !== was) changed[a.start + i] = true; }
+      else if (a.kind === 'c') { if ((dirs[a.start] === 'R') !== was) changed[a.start] = true; }
+    }
+
+    const groups = [];
+    for (const s of segs) {
+      const g = groups[groups.length - 1];
+      if (g && g.dir === s.dir) g.segs.push(s); else groups.push({ dir: s.dir, segs: [s] });
+    }
+
+    if (groups.length === 1) {
+      if ((groups[0].dir === 'R') !== was) { setRtl(run, groups[0].dir === 'R', ctx.opts); ctx.stats.runsFixed++; touched = true; }
+      continue;
+    }
+    // mixed directions inside one run: split into one run per direction
+    const doc = run.ownerDocument, rPr = child(run, 'rPr');
+    for (const g of groups) {
+      const nr = run.cloneNode(false);
+      if (rPr) nr.appendChild(rPr.cloneNode(true));
+      for (const s of g.segs) {
+        if (s.a.kind === 't' && !s.whole) {
+          const t = mk(doc, run, 't');
+          t.textContent = s.a.chars.slice(s.from, s.to).join('');
+          t.setAttributeNS(XMLNS, 'xml:space', 'preserve');
+          nr.appendChild(t);
+        } else nr.appendChild(s.a.el);
+      }
+      if (hasRtl(nr) !== (g.dir === 'R')) setRtl(nr, g.dir === 'R', ctx.opts);
+      run.parentNode.insertBefore(nr, run);
+    }
+    run.parentNode.removeChild(run);
+    ctx.stats.runsSplit++; ctx.stats.runsFixed++; touched = true;
+  }
+
+  if (ctx.opts.setBidi && explicit === undefined && paraDir === 'R') {
+    let pPr = child(p, 'pPr');
+    if (!pPr) { pPr = mk(p.ownerDocument, p, 'pPr'); p.insertBefore(pPr, p.firstChild); }
+    insertOrdered(pPr, mk(p.ownerDocument, p, 'bidi'), PPR_ORDER);
+    ctx.stats.parasBidi++; touched = true;
+  }
+
+  if (touched) {
+    ctx.stats.parasChanged++;
+    if (ctx.stats.samples.length < 10) ctx.stats.samples.push({ chars, changed });
+  }
+}
+
+function processXml(xml, ctx) {
+  const doc = new DOMParser().parseFromString(xml, 'application/xml');
+  if (doc.getElementsByTagName('parsererror').length) return null;
+  const before = ctx.stats.parasChanged;
+  for (const p of Array.from(doc.getElementsByTagNameNS(W, 'p'))) processParagraph(p, ctx);
+  if (ctx.stats.parasChanged === before) return null;
+  const decl = (xml.match(/^\s*<\?xml[^>]*\?>/) || ['<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'])[0];
+  return decl + '\r\n' + new XMLSerializer().serializeToString(doc.documentElement);
+}
+
+const PART_RE = /^word\/(document|footnotes|endnotes|comments|header\d*|footer\d*)\.xml$/;
+
+async function fixDocx(arrayBuffer, opts) {
+  requireStreams();
+  opts = Object.assign({ syncCs: true, setBidi: false }, opts);
+  const entries = readZip(new Uint8Array(arrayBuffer));
+  if (!entries.some((e) => e.name === 'word/document.xml')) throw new Error('word/document.xml not found: this does not look like a Word document.');
+  const dec = new TextDecoder('utf-8'), enc = new TextEncoder();
+  const stylesEntry = entries.find((e) => e.name === 'word/styles.xml');
+  const styleInfo = parseStyles(stylesEntry ? dec.decode(await entryBytes(stylesEntry)) : '');
+  const ctx = { opts, styleInfo, stats: { parasChanged: 0, runsFixed: 0, runsSplit: 0, parasBidi: 0, samples: [] } };
+  for (const en of entries) {
+    if (!PART_RE.test(en.name)) continue;
+    const out = processXml(dec.decode(await entryBytes(en)), ctx);
+    if (out !== null) en.newData = enc.encode(out);
+  }
+  const blob = await writeZip(entries);
+  return { blob, stats: ctx.stats };
+}
+
+window.RTLFixer = { resolve, firstStrong, classify, fixDocx, readZip, entryBytes };
+
+/* ======================================================================
+ * 5. UI
+ * ==================================================================== */
+const $ = (id) => document.getElementById(id);
+let fileBuf = null, fileName = 'document.docx', lastBlob = null;
+
+function say(kind, text) { const m = $('msg'); m.className = kind; m.textContent = text; }
+function download(blob, name) {
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(blob); a.download = name;
+  document.body.appendChild(a); a.click(); a.remove();
+  setTimeout(() => URL.revokeObjectURL(a.href), 10000);
+}
+const outName = () => fileName.replace(/\.docx$/i, '') + '.fixed.docx';
+
+async function run(autoDownload) {
+  $('msg').className = '';
+  try {
+    const { blob, stats } = await fixDocx(fileBuf, { syncCs: $('optCs').checked, setBidi: $('optBidi').checked });
+    lastBlob = blob;
+    $('sParas').textContent = stats.parasChanged; $('sRuns').textContent = stats.runsFixed;
+    $('sSplit').textContent = stats.runsSplit; $('sBidi').textContent = stats.parasBidi;
+    const ul = $('samples'); ul.textContent = '';
+    for (const s of stats.samples) {
+      const li = document.createElement('li'); li.dir = 'auto';
+      let i = 0;
+      while (i < s.chars.length) {
+        let j = i; while (j < s.chars.length && s.changed[j] === s.changed[i]) j++;
+        const txt = s.chars.slice(i, j).join('');
+        if (s.changed[i]) { const m = document.createElement('mark'); m.textContent = txt; li.appendChild(m); }
+        else li.appendChild(document.createTextNode(txt));
+        i = j;
+      }
+      ul.appendChild(li);
+    }
+    $('sampleHint').textContent = stats.samples.length
+      ? 'Highlighted characters had their direction marking changed (first ' + stats.samples.length + ' paragraphs):'
+      : 'Nothing needed fixing; the file was written back unchanged.';
+    $('result').style.display = 'block'; $('again').disabled = false;
+    say('ok', stats.parasChanged ? 'Done. Fixed ' + stats.parasChanged + ' paragraph(s).' : 'Done. No changes were necessary.');
+    if (autoDownload) download(blob, outName());
+  } catch (err) {
+    console.error(err); say('err', err.message || String(err));
+  }
+}
+
+async function loadFile(f) {
+  if (!f) return;
+  fileName = f.name;
+  fileBuf = await f.arrayBuffer();
+  await run(true);
+}
+
+$('drop').addEventListener('click', () => $('file').click());
+$('drop').addEventListener('keydown', (e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); $('file').click(); } });
+$('file').addEventListener('change', (e) => { loadFile(e.target.files[0]); e.target.value = ''; });
+for (const ev of ['dragenter', 'dragover']) $('drop').addEventListener(ev, (e) => { e.preventDefault(); $('drop').classList.add('over'); });
+for (const ev of ['dragleave', 'drop']) $('drop').addEventListener(ev, (e) => { e.preventDefault(); $('drop').classList.remove('over'); });
+$('drop').addEventListener('drop', (e) => loadFile(e.dataTransfer.files[0]));
+$('again').addEventListener('click', () => lastBlob && download(lastBlob, outName()));
+for (const id of ['optCs', 'optBidi']) $(id).addEventListener('change', () => { if (fileBuf) run(false); });
+})();
+</script>
+</body>
+</html>
