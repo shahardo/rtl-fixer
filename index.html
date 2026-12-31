@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>DOCX RTL Fixer</title>
+<title>DOCX / PPTX RTL Fixer</title>
 <style>
   :root { --fg:#1f2430; --muted:#667085; --line:#d7dce5; --accent:#2457d6; --bg:#f4f6fa; --ok:#157347; --err:#b42318; }
   * { box-sizing: border-box; }
@@ -37,22 +37,22 @@
 </head>
 <body>
 <main>
-  <h1>DOCX RTL Fixer</h1>
-  <p class="sub">Fixes the direction (<code>&lt;w:rtl/&gt;</code>) of spaces, brackets, quotes and punctuation in mixed Hebrew / English text. Runs entirely in your browser &mdash; the file is never uploaded.</p>
+  <h1>DOCX / PPTX RTL Fixer</h1>
+  <p class="sub">Fixes the direction marking (<code>&lt;w:rtl/&gt;</code> in Word, <code>&lt;a:rtl/&gt;</code> in PowerPoint) of spaces, brackets, quotes and punctuation in mixed Hebrew / English text. Works on <b>.docx</b> and <b>.pptx</b> files and runs entirely in your browser &mdash; the file is never uploaded.</p>
 
   <div class="card">
-    <div id="drop" tabindex="0" role="button" aria-label="Choose a .docx file">
-      <strong>Choose a .docx file</strong> or drop it here
-      <small>The fixed file is downloaded automatically as <em>name.fixed.docx</em></small>
+    <div id="drop" tabindex="0" role="button" aria-label="Choose a .docx or .pptx file">
+      <strong>Choose a .docx or .pptx file</strong> or drop it here
+      <small>The fixed file is downloaded automatically as <em>name.fixed.docx</em> / <em>name.fixed.pptx</em></small>
     </div>
-    <input id="file" type="file" accept=".docx,application/vnd.openxmlformats-officedocument.wordprocessingml.document" hidden>
+    <input id="file" type="file" accept=".docx,.pptx,application/vnd.openxmlformats-officedocument.wordprocessingml.document,application/vnd.openxmlformats-officedocument.presentationml.presentation" hidden>
 
     <label class="opt"><input type="checkbox" id="optCs" checked>
-      <span>Keep size / bold / italic when a run becomes RTL
+      <span>Keep size / bold / italic when a run becomes RTL <em>(.docx only)</em>
         <small>Copies <code>sz</code>, <code>b</code>, <code>i</code> to <code>szCs</code>, <code>bCs</code>, <code>iCs</code> if missing, so the complex-script formatting Word applies to RTL runs looks the same.</small></span></label>
     <label class="opt"><input type="checkbox" id="optBidi">
-      <span>Also mark Hebrew/Arabic-led paragraphs as right-to-left (<code>&lt;w:bidi/&gt;</code>)
-        <small>Off by default. Paragraph direction is otherwise only read, never changed. Turning this on can flip left/right alignment.</small></span></label>
+      <span>Also mark Hebrew/Arabic-led paragraphs as right-to-left (<code>&lt;w:bidi/&gt;</code> / <code>rtl="1"</code>)
+        <small>Off by default. Paragraph direction is otherwise only read, never changed. In Word, turning this on can flip left/right alignment.</small></span></label>
   </div>
 
   <p id="msg"></p>
@@ -239,7 +239,12 @@ async function entryBytes(en) {
   throw new Error('Unsupported zip compression method ' + en.method + ' in ' + en.name);
 }
 
-async function writeZip(entries) {
+const MIME = {
+  docx: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+  pptx: 'application/vnd.openxmlformats-officedocument.presentationml.presentation'
+};
+
+async function writeZip(entries, mime) {
   const chunks = [], central = [];
   let off = 0;
   const u16 = (v) => new Uint8Array([v & 255, (v >>> 8) & 255]);
@@ -261,7 +266,7 @@ async function writeZip(entries) {
   for (const c of central) push(...c);
   const cdSize = off - cdStart;
   push(u32(0x06054B50), u16(0), u16(0), u16(entries.length), u16(entries.length), u32(cdSize), u32(cdStart), u16(0));
-  return new Blob(chunks, { type: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document' });
+  return new Blob(chunks, { type: mime || MIME.docx });
 }
 
 /* ======================================================================
@@ -291,7 +296,7 @@ function insertOrdered(parent, el, order) {
   const idx = order.indexOf(el.localName);
   for (let c = parent.firstChild; c; c = c.nextSibling) {
     if (c.nodeType !== 1) continue;
-    const ci = c.namespaceURI === W ? order.indexOf(c.localName) : -1;
+    const ci = c.namespaceURI === el.namespaceURI ? order.indexOf(c.localName) : -1;
     if ((ci < 0 ? Infinity : ci) > idx) { parent.insertBefore(el, c); return; }
   }
   parent.appendChild(el);
@@ -479,11 +484,125 @@ function processParagraph(p, ctx) {
   }
 }
 
-function processXml(xml, ctx) {
+/* ======================================================================
+ * 4b. DrawingML (PowerPoint) paragraphs
+ *     a:p > (a:pPr, (a:r | a:br | a:fld)*, a:endParaRPr);  a:r > (a:rPr, a:t)
+ *     Direction: <a:pPr rtl="1"> per paragraph, <a:rtl val="0|1"/> inside a:rPr per run.
+ *     An absent run-level <a:rtl/> inherits the paragraph direction.
+ * ==================================================================== */
+const A = 'http://schemas.openxmlformats.org/drawingml/2006/main';
+const DML_RPR_ORDER = ['ln','noFill','solidFill','gradFill','blipFill','pattFill','grpFill','effectLst','effectDag','highlight',
+  'uLnTx','uLn','uFillTx','uFill','latin','ea','cs','sym','hlinkClick','hlinkMouseOver','rtl','extLst'];
+
+function childA(el, name) {
+  for (let c = el.firstChild; c; c = c.nextSibling)
+    if (c.nodeType === 1 && c.namespaceURI === A && c.localName === name) return c;
+  return null;
+}
+function mkA(doc, like, name) { return doc.createElementNS(A, prefixOf(like) + name); }
+function attrBool(v) { return v === null ? undefined : (v === '1' || v === 'true'); }
+
+// true / false when stated explicitly on the paragraph or in its text body's list style; undefined otherwise
+function paraRtlDml(p) {
+  const pPr = childA(p, 'pPr');
+  let b = pPr ? attrBool(pPr.getAttribute('rtl')) : undefined;
+  if (b !== undefined) return b;
+  const lst = p.parentNode && p.parentNode.nodeType === 1 ? childA(p.parentNode, 'lstStyle') : null;
+  if (lst) {
+    const lvl = pPr ? parseInt(pPr.getAttribute('lvl') || '0', 10) || 0 : 0;
+    for (const name of ['lvl' + (lvl + 1) + 'pPr', 'defPPr']) {
+      const lp = childA(lst, name);
+      if (lp) { b = attrBool(lp.getAttribute('rtl')); if (b !== undefined) return b; }
+    }
+  }
+  return undefined;
+}
+
+function effRtlDml(run, paraRtl) {
+  const rPr = childA(run, 'rPr'), r = rPr && childA(rPr, 'rtl');
+  if (!r) return paraRtl;
+  const v = r.getAttribute('val');
+  return !(v === '0' || v === 'false');
+}
+
+function setRtlDml(run, on, paraRtl) {
+  const doc = run.ownerDocument;
+  let rPr = childA(run, 'rPr');
+  let r = rPr && childA(rPr, 'rtl');
+  if (on === paraRtl) { if (r) rPr.removeChild(r); return; }      // same as inherited: no explicit element needed
+  if (!rPr) { rPr = mkA(doc, run, 'rPr'); run.insertBefore(rPr, run.firstChild); }
+  if (!r) { r = mkA(doc, run, 'rtl'); insertOrdered(rPr, r, DML_RPR_ORDER); }
+  if (on) r.removeAttribute('val'); else r.setAttribute('val', '0');
+}
+
+function processParagraphDml(p, ctx) {
+  const items = [], chars = [];
+  for (let c = p.firstChild; c; c = c.nextSibling) {
+    if (c.nodeType !== 1 || c.namespaceURI !== A) continue;
+    if (c.localName === 'r' || c.localName === 'fld') {
+      const t = childA(c, 't'), cs = Array.from(t ? t.textContent : '');
+      items.push({ el: c, kind: c.localName, start: chars.length, chars: cs });
+      for (const ch of cs) chars.push(ch);
+    } else if (c.localName === 'br') chars.push('\n');
+  }
+  if (!chars.length) return;
+
+  const explicit = paraRtlDml(p);
+  const paraDir = explicit === undefined ? firstStrong(chars) : explicit ? 'R' : 'L';
+  const dirs = resolve(chars, paraDir);
+  const changed = new Array(chars.length).fill(false);
+  let touched = false, paraRtl = explicit === true;
+
+  if (ctx.opts.setBidi && explicit === undefined && paraDir === 'R') {
+    let pPr = childA(p, 'pPr');
+    if (!pPr) { pPr = mkA(p.ownerDocument, p, 'pPr'); p.insertBefore(pPr, p.firstChild); }
+    pPr.setAttribute('rtl', '1');
+    paraRtl = true; ctx.stats.parasBidi++; touched = true;
+  }
+
+  for (const it of items) {
+    if (it.kind !== 'r' || !it.chars.length) continue;      // fields only provide context
+    const run = it.el, was = effRtlDml(run, paraRtl), n = it.chars.length;
+    for (let i = 0; i < n; i++) if ((dirs[it.start + i] === 'R') !== was) changed[it.start + i] = true;
+    const groups = [];
+    for (let i = 0; i < n; ) {
+      let j = i; const d = dirs[it.start + i];
+      while (j < n && dirs[it.start + j] === d) j++;
+      groups.push({ dir: d, from: i, to: j });
+      i = j;
+    }
+    if (groups.length === 1) {
+      const need = groups[0].dir === 'R';
+      if (need !== was) { setRtlDml(run, need, paraRtl); ctx.stats.runsFixed++; touched = true; }
+      continue;
+    }
+    const doc = run.ownerDocument, rPr = childA(run, 'rPr');
+    for (const g of groups) {
+      const nr = run.cloneNode(false);
+      if (rPr) nr.appendChild(rPr.cloneNode(true));
+      const t = mkA(doc, run, 't');
+      t.textContent = it.chars.slice(g.from, g.to).join('');
+      nr.appendChild(t);
+      const need = g.dir === 'R';
+      if (effRtlDml(nr, paraRtl) !== need) setRtlDml(nr, need, paraRtl);
+      run.parentNode.insertBefore(nr, run);
+    }
+    run.parentNode.removeChild(run);
+    ctx.stats.runsSplit++; ctx.stats.runsFixed++; touched = true;
+  }
+
+  if (touched) {
+    ctx.stats.parasChanged++;
+    if (ctx.stats.samples.length < 10) ctx.stats.samples.push({ chars, changed });
+  }
+}
+
+function processXml(xml, ctx, ns, processor) {
+  ns = ns || W; processor = processor || processParagraph;
   const doc = new DOMParser().parseFromString(xml, 'application/xml');
   if (doc.getElementsByTagName('parsererror').length) return null;
   const before = ctx.stats.parasChanged;
-  for (const p of Array.from(doc.getElementsByTagNameNS(W, 'p'))) processParagraph(p, ctx);
+  for (const p of Array.from(doc.getElementsByTagNameNS(ns, 'p'))) processor(p, ctx);
   if (ctx.stats.parasChanged === before) return null;
   const decl = (xml.match(/^\s*<\?xml[^>]*\?>/) || ['<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'])[0];
   return decl + '\r\n' + new XMLSerializer().serializeToString(doc.documentElement);
@@ -491,31 +610,40 @@ function processXml(xml, ctx) {
 
 const PART_RE = /^word\/(document|footnotes|endnotes|comments|header\d*|footer\d*)\.xml$/;
 
-async function fixDocx(arrayBuffer, opts) {
+const PPTX_PART_RE = /^ppt\/(slides|notesSlides|slideLayouts|slideMasters|charts)\/[^/]+\.xml$|^ppt\/diagrams\/(data|drawing)[^/]*\.xml$/;
+
+async function fixOffice(arrayBuffer, opts) {
   requireStreams();
   opts = Object.assign({ syncCs: true, setBidi: false }, opts);
   const entries = readZip(new Uint8Array(arrayBuffer));
-  if (!entries.some((e) => e.name === 'word/document.xml')) throw new Error('word/document.xml not found: this does not look like a Word document.');
+  const has = (n) => entries.some((e) => e.name === n);
+  const kind = has('word/document.xml') ? 'docx' : has('ppt/presentation.xml') ? 'pptx' : null;
+  if (!kind) throw new Error('This does not look like a Word (.docx) or PowerPoint (.pptx) file.');
   const dec = new TextDecoder('utf-8'), enc = new TextEncoder();
-  const stylesEntry = entries.find((e) => e.name === 'word/styles.xml');
-  const styleInfo = parseStyles(stylesEntry ? dec.decode(await entryBytes(stylesEntry)) : '');
+  let styleInfo = null;
+  if (kind === 'docx') {
+    const stylesEntry = entries.find((e) => e.name === 'word/styles.xml');
+    styleInfo = parseStyles(stylesEntry ? dec.decode(await entryBytes(stylesEntry)) : '');
+  }
   const ctx = { opts, styleInfo, stats: { parasChanged: 0, runsFixed: 0, runsSplit: 0, parasBidi: 0, samples: [] } };
+  const partRe = kind === 'docx' ? PART_RE : PPTX_PART_RE;
   for (const en of entries) {
-    if (!PART_RE.test(en.name)) continue;
-    const out = processXml(dec.decode(await entryBytes(en)), ctx);
+    if (!partRe.test(en.name)) continue;
+    const xml = dec.decode(await entryBytes(en));
+    const out = kind === 'docx' ? processXml(xml, ctx) : processXml(xml, ctx, A, processParagraphDml);
     if (out !== null) en.newData = enc.encode(out);
   }
-  const blob = await writeZip(entries);
-  return { blob, stats: ctx.stats };
+  const blob = await writeZip(entries, MIME[kind]);
+  return { blob, stats: ctx.stats, kind };
 }
 
-window.RTLFixer = { resolve, firstStrong, classify, fixDocx, readZip, entryBytes };
+window.RTLFixer = { resolve, firstStrong, classify, fixOffice, fixDocx: fixOffice, readZip, entryBytes };
 
 /* ======================================================================
  * 5. UI
  * ==================================================================== */
 const $ = (id) => document.getElementById(id);
-let fileBuf = null, fileName = 'document.docx', lastBlob = null;
+let fileBuf = null, fileName = 'document.docx', lastBlob = null, lastKind = 'docx';
 
 function say(kind, text) { const m = $('msg'); m.className = kind; m.textContent = text; }
 function download(blob, name) {
@@ -524,13 +652,13 @@ function download(blob, name) {
   document.body.appendChild(a); a.click(); a.remove();
   setTimeout(() => URL.revokeObjectURL(a.href), 10000);
 }
-const outName = () => fileName.replace(/\.docx$/i, '') + '.fixed.docx';
+const outName = () => fileName.replace(/\.(docx|pptx)$/i, '') + '.fixed.' + lastKind;
 
 async function run(autoDownload) {
   $('msg').className = '';
   try {
-    const { blob, stats } = await fixDocx(fileBuf, { syncCs: $('optCs').checked, setBidi: $('optBidi').checked });
-    lastBlob = blob;
+    const { blob, stats, kind } = await fixOffice(fileBuf, { syncCs: $('optCs').checked, setBidi: $('optBidi').checked });
+    lastBlob = blob; lastKind = kind;
     $('sParas').textContent = stats.parasChanged; $('sRuns').textContent = stats.runsFixed;
     $('sSplit').textContent = stats.runsSplit; $('sBidi').textContent = stats.parasBidi;
     const ul = $('samples'); ul.textContent = '';
@@ -550,7 +678,7 @@ async function run(autoDownload) {
       ? 'Highlighted characters had their direction marking changed (first ' + stats.samples.length + ' paragraphs):'
       : 'Nothing needed fixing; the file was written back unchanged.';
     $('result').style.display = 'block'; $('again').disabled = false;
-    say('ok', stats.parasChanged ? 'Done. Fixed ' + stats.parasChanged + ' paragraph(s).' : 'Done. No changes were necessary.');
+    say('ok', stats.parasChanged ? 'Done. Fixed ' + stats.parasChanged + ' paragraph(s) in the ' + (kind === 'pptx' ? 'presentation' : 'document') + '.' : 'Done. No changes were necessary.');
     if (autoDownload) download(blob, outName());
   } catch (err) {
     console.error(err); say('err', err.message || String(err));
